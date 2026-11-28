@@ -1205,10 +1205,12 @@ async function renderShopList(ownerId, nav){
       ]);
       claims0 = c.data || []; pledges0 = p.data || []; line0 = w.data || [];
     } else if (ids0.length) {
-      // Secret Santa, non-shared list: load ONLY my own claims, so I can track
-      // what I claimed and bought. Nobody else's claim status is ever fetched,
-      // so the secrecy of the draw is preserved.
-      const c = await sb.from('claims').select('*').in('item_id', ids0).eq('active', true).eq('claimer_id', me.id);
+      // Secret Santa, non-shared list: load ALL claims so an item someone
+      // already took shows as claimed and can't be double-claimed. Claimer
+      // names are never rendered for other people here (see chip code) —
+      // shoppers see only "Claimed by someone" — and the list owner never
+      // sees claim status on their own list at all.
+      const c = await sb.from('claims').select('*').in('item_id', ids0).eq('active', true);
       claims0 = c.data || [];
     }
     const { data: shopQs0 } = await sb.from('questions').select('*').eq('owner_id', effOwner).order('created_at');
@@ -1242,9 +1244,10 @@ async function renderShopList(ownerId, nav){
     const waiters = line.filter(w => w.item_id === it.id);
     const myLine = waiters.find(w => w.person_id === me.id);
     let chips = '';
-    if (claim) chips += (claim.status === 'bought' || claim.status === 'wrapped')
-      ? `<span class="chip bought">${t().statusBought(dispName(claim.claimer_id))}</span>`
-      : `<span class="chip claimed">${t().statusClaimed(dispName(claim.claimer_id))}</span>`;
+    if (claim) { const cn = (ssPrivate && claim.claimer_id !== me.id) ? t().someoneAnon : dispName(claim.claimer_id);
+      chips += (claim.status === 'bought' || claim.status === 'wrapped')
+      ? `<span class="chip bought">${t().statusBought(cn)}</span>`
+      : `<span class="chip claimed">${t().statusClaimed(cn)}</span>`; }
     else if (funded) chips += `<span class="chip funded">${t().statusFunded}</span><span class="chip pool">${t().statusPool(pooled, it.price)}</span>`;
     else if (pls.length) chips += `<span class="chip pool">${t().statusPool(pooled, it.price)}</span>`;
     else chips += `<span class="chip open">${t().statusOpen}</span>`;
@@ -1261,7 +1264,7 @@ async function renderShopList(ownerId, nav){
         ? `<button class="btn small ghost" data-withdraw="${it.id}">${t().release} (${money(myPledge.amount)})</button>`
         : `<span class="rowflex"><input type="number" id="pl-${it.id}" placeholder="${t().pledgePh}" min="1" step="0.01" inputmode="decimal" style="max-width:150px"><button class="btn small green" data-pledge="${it.id}">${t().joinPool}</button></span>`;
     }
-    if (claim && claim.claimer_id !== me.id) {
+    if (claim && claim.claimer_id !== me.id && !ssPrivate) {
       actions += myLine
         ? `<button class="btn small ghost" data-unline="${it.id}">${t().leaveLine}</button><span class="muted">${t().youNext}</span>`
         : `<button class="btn small ghost" data-line="${it.id}">${t().getInLine}</button>`;
@@ -1319,10 +1322,8 @@ async function renderShopList(ownerId, nav){
   });
   app.querySelectorAll('[data-claim]').forEach(b => b.addEventListener('click', async () => {
     const it = items.find(x => x.id === b.dataset.claim);
-    let exq = sb.from('claims').select('*').eq('item_id', it.id).eq('active', true);
-    if (ssPrivate) exq = exq.eq('claimer_id', me.id);
-    const { data: existing } = await exq;
-    if (existing && existing.length) { toast(t().statusClaimed(dispName(existing[0].claimer_id))); return rerender(); }
+    const { data: existing } = await sb.from('claims').select('*').eq('item_id', it.id).eq('active', true);
+    if (existing && existing.length) { toast(t().statusClaimed(ssPrivate ? t().someoneAnon : dispName(existing[0].claimer_id))); return rerender(); }
     const { error } = await sb.from('claims').insert({ item_id: it.id, claimer_id: me.id, status: 'claimed' });
     if (error) { toast(error.message); return; }
     logActivity(me.id, ownerId, it.id, 'claim', it.title);
