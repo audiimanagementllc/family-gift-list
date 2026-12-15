@@ -473,6 +473,10 @@ let me = null;             // current person object (the human using the app)
 let space = null;          // current family space { id, code, name, mode, budget, draw_done }
 const isSS = () => !!(space && space.mode === 'secret-santa');
 const listOwnerId = (p) => (p && p.alias_of) || (p && p.id);   // a person in two spaces can share one canonical list
+// The same human can have a person record in each family (alias-linked).
+// Claims made under any linked record are still their own claims.
+const myLinkedIdList = () => me ? [...new Set([me.id, ...allPeople.filter(p => listOwnerId(p) === listOwnerId(me)).map(p => p.id)])] : [];
+const isMeId = (id) => myLinkedIdList().includes(id);
 let extraNames = {};       // names of people from other spaces (e.g. cross-space claimers)
 async function resolveNames(ids){
   const missing = [...new Set(ids)].filter(id => id && !people.find(p => p.id === id) && !extraNames[id]);
@@ -1224,6 +1228,9 @@ async function renderShopList(ownerId, nav){
   let claims = bundle.claims, pledges = bundle.pledges, line = bundle.line;
   await resolveNames([...claims.map(c => c.claimer_id), ...pledges.map(p => p.person_id), ...line.map(w => w.person_id)]);
   const dispName = (id) => people.find(p => p.id === id) ? personName(id) : t().someoneAnon;   // never show the other family's names
+  // In Secret Santa, another shopper is always anonymous — including on the
+  // shared/alias Anthony and Miriam lists. Only your own identity is named.
+  const shopperName = (id) => isMeId(id) ? me.name : (isSS() ? t().someoneAnon : dispName(id));
   const shopQs = bundle.shopQs;
   const prioStars = (n) => '⭐'.repeat(4 - n);
   const claimsOn = !isSS() || shared;
@@ -1240,20 +1247,20 @@ async function renderShopList(ownerId, nav){
     const pls = pledges.filter(p => p.item_id === it.id);
     const pooled = pls.reduce((s, p) => s + Number(p.amount), 0);
     const funded = it.price != null && pooled >= Number(it.price) && pls.length > 0;
-    const myPledge = pls.find(p => p.person_id === me.id);
+    const myPledge = pls.find(p => isMeId(p.person_id));
     const waiters = line.filter(w => w.item_id === it.id);
-    const myLine = waiters.find(w => w.person_id === me.id);
+    const myLine = waiters.find(w => isMeId(w.person_id));
     let chips = '';
-    if (claim) { const cn = (ssPrivate && claim.claimer_id !== me.id) ? t().someoneAnon : dispName(claim.claimer_id);
+    if (claim) { const cn = shopperName(claim.claimer_id);
       chips += (claim.status === 'bought' || claim.status === 'wrapped')
       ? `<span class="chip bought">${t().statusBought(cn)}</span>`
       : `<span class="chip claimed">${t().statusClaimed(cn)}</span>`; }
     else if (funded) chips += `<span class="chip funded">${t().statusFunded}</span><span class="chip pool">${t().statusPool(pooled, it.price)}</span>`;
     else if (pls.length) chips += `<span class="chip pool">${t().statusPool(pooled, it.price)}</span>`;
     else chips += `<span class="chip open">${t().statusOpen}</span>`;
-    if (waiters.length) chips += `<span class="chip">${t().inLine(waiters.map(w => dispName(w.person_id)).join(', '))}</span>`;
+    if (waiters.length) chips += `<span class="chip">${t().inLine(waiters.map(w => shopperName(w.person_id)).join(', '))}</span>`;
     let actions = '';
-    if (claim && claim.claimer_id === me.id) {
+    if (claim && isMeId(claim.claimer_id)) {
       if (claim.status === 'claimed') actions += `<button class="btn small green" data-bought="${it.id}">${t().markBought}</button>`;
       actions += `<button class="btn small ghost" data-release="${it.id}">${t().release}</button>`;
     } else if (!claim && !funded && !pls.length) {
@@ -1264,7 +1271,7 @@ async function renderShopList(ownerId, nav){
         ? `<button class="btn small ghost" data-withdraw="${it.id}">${t().release} (${money(myPledge.amount)})</button>`
         : `<span class="rowflex"><input type="number" id="pl-${it.id}" placeholder="${t().pledgePh}" min="1" step="0.01" inputmode="decimal" style="max-width:150px"><button class="btn small green" data-pledge="${it.id}">${t().joinPool}</button></span>`;
     }
-    if (claim && claim.claimer_id !== me.id && !ssPrivate) {
+    if (claim && !isMeId(claim.claimer_id) && !ssPrivate) {
       actions += myLine
         ? `<button class="btn small ghost" data-unline="${it.id}">${t().leaveLine}</button><span class="muted">${t().youNext}</span>`
         : `<button class="btn small ghost" data-line="${it.id}">${t().getInLine}</button>`;
@@ -1323,7 +1330,7 @@ async function renderShopList(ownerId, nav){
   app.querySelectorAll('[data-claim]').forEach(b => b.addEventListener('click', async () => {
     const it = items.find(x => x.id === b.dataset.claim);
     const { data: existing } = await sb.from('claims').select('*').eq('item_id', it.id).eq('active', true);
-    if (existing && existing.length) { toast(t().statusClaimed(ssPrivate ? t().someoneAnon : dispName(existing[0].claimer_id))); return rerender(); }
+    if (existing && existing.length) { toast(t().statusClaimed(shopperName(existing[0].claimer_id))); return rerender(); }
     const { error } = await sb.from('claims').insert({ item_id: it.id, claimer_id: me.id, status: 'claimed' });
     if (error) { toast(error.message); return; }
     logActivity(me.id, ownerId, it.id, 'claim', it.title);
@@ -1332,13 +1339,13 @@ async function renderShopList(ownerId, nav){
   app.querySelectorAll('[data-bought]').forEach(b => b.addEventListener('click', async () => {
     const it = items.find(x => x.id === b.dataset.bought);
     // Optimistic: update the cached claim and repaint instantly; persist in the background.
-    const claim = claims.find(c => c.item_id === it.id && c.claimer_id === me.id);
+    const claim = claims.find(c => c.item_id === it.id && isMeId(c.claimer_id));
     if (claim) claim.status = 'bought';
     toast(t().boughtOk);
     bust('home:coverage', 'claims:mine');
     renderShopList(ownerId);
     try {
-      const { error } = await sb.from('claims').update({ status: 'bought' }).eq('item_id', it.id).eq('claimer_id', me.id).eq('active', true);
+      const { error } = await sb.from('claims').update({ status: 'bought' }).eq('item_id', it.id).eq('claimer_id', (claim && claim.claimer_id) || me.id).eq('active', true);
       if (error) { bust(shopKey); renderShopList(ownerId); }
     } catch(e) { bust(shopKey); renderShopList(ownerId); }
     logActivity(me.id, ownerId, it.id, 'bought', it.title);
@@ -1346,7 +1353,8 @@ async function renderShopList(ownerId, nav){
   app.querySelectorAll('[data-release]').forEach(b => b.addEventListener('click', async () => {
     if (!(await uiConfirm(t().confirmRelease))) return;
     const it = items.find(x => x.id === b.dataset.release);
-    await sb.from('claims').update({ active: false }).eq('item_id', it.id).eq('claimer_id', me.id).eq('active', true);
+    const myClaim = claims.find(c => c.item_id === it.id && isMeId(c.claimer_id));
+    await sb.from('claims').update({ active: false }).eq('item_id', it.id).eq('claimer_id', (myClaim && myClaim.claimer_id) || me.id).eq('active', true);
     logActivity(me.id, ownerId, it.id, 'release', it.title);
     const { data: w } = await sb.from('waitlist').select('*').eq('item_id', it.id).eq('active', true).order('created_at').limit(1);
     if (w && w.length) await flag(w[0].person_id, it.id, t().yourTurnFlag(it.title, owner.name));
@@ -1372,10 +1380,11 @@ async function renderShopList(ownerId, nav){
     const pls = pledges.filter(p => p.item_id === it.id);
     const pooledBefore = pls.reduce((s, p) => s + Number(p.amount), 0);
     const wasFunded = it.price != null && pooledBefore >= Number(it.price);
-    await sb.from('pledges').update({ active: false }).eq('item_id', it.id).eq('person_id', me.id).eq('active', true);
+    const myPl = pls.find(x => isMeId(x.person_id));
+    await sb.from('pledges').update({ active: false }).eq('item_id', it.id).eq('person_id', (myPl && myPl.person_id) || me.id).eq('active', true);
     await logActivity(me.id, ownerId, it.id, 'withdraw', it.title);
     if (wasFunded) {
-      for (const p of pls) if (p.person_id !== me.id) await flag(p.person_id, it.id, t().unfundedFlag(it.title, owner.name));
+      for (const p of pls) if (!isMeId(p.person_id)) await flag(p.person_id, it.id, t().unfundedFlag(it.title, owner.name));
     }
     toast(t().withdrewOk); rerender();
   }));
@@ -1388,7 +1397,8 @@ async function renderShopList(ownerId, nav){
   }));
   app.querySelectorAll('[data-unline]').forEach(b => b.addEventListener('click', async () => {
     const it = items.find(x => x.id === b.dataset.unline);
-    await sb.from('waitlist').update({ active: false }).eq('item_id', it.id).eq('person_id', me.id).eq('active', true);
+    const myW = line.find(w => w.item_id === it.id && isMeId(w.person_id));
+    await sb.from('waitlist').update({ active: false }).eq('item_id', it.id).eq('person_id', (myW && myW.person_id) || me.id).eq('active', true);
     toast(t().leftLineOk); rerender();
   }));
 }
@@ -1436,9 +1446,9 @@ async function renderMyClaims(){
   let mc = cacheGet('claims:mine');
   if (!mc) {
     const [{ data: claims0 }, { data: pledges0 }, { data: line0 }] = await Promise.all([
-      sb.from('claims').select('*').eq('claimer_id', me.id).eq('active', true).order('created_at', { ascending: false }),
-      sb.from('pledges').select('*').eq('person_id', me.id).eq('active', true).order('created_at', { ascending: false }),
-      sb.from('waitlist').select('*').eq('person_id', me.id).eq('active', true).order('created_at', { ascending: false })
+      sb.from('claims').select('*').in('claimer_id', myLinkedIdList()).eq('active', true).order('created_at', { ascending: false }),
+      sb.from('pledges').select('*').in('person_id', myLinkedIdList()).eq('active', true).order('created_at', { ascending: false }),
+      sb.from('waitlist').select('*').in('person_id', myLinkedIdList()).eq('active', true).order('created_at', { ascending: false })
     ]);
     const itemIds = [...new Set([...(claims0||[]), ...(pledges0||[]), ...(line0||[])].map(x => x.item_id))];
     let itemsById0 = {};
@@ -1449,6 +1459,7 @@ async function renderMyClaims(){
     mc = cacheSet('claims:mine', { claims: claims0, pledges: pledges0, line: line0, itemsById: itemsById0 });
   }
   const claims = mc.claims, pledges = mc.pledges, line = mc.line, itemsById = mc.itemsById;
+  await resolveNames(Object.values(itemsById).map(i => i.owner_id));
   const priceOf = (id) => Number(itemsById[id]?.price) || 0;
   const claimTotal = (claims || []).reduce((s, c) => s + priceOf(c.item_id), 0);
   const boughtTotal = (claims || []).filter(c => c.status === 'bought' || c.status === 'wrapped').reduce((s, c) => s + priceOf(c.item_id), 0);
@@ -1585,7 +1596,7 @@ async function renderOrganizer(){
     </div>
     <div class="card">
       <h2>${t().activityTitle}</h2>
-      <div class="log">${(acts||[]).map(a => `<div>${new Date(a.created_at).toLocaleString()} — <b>${esc(nameOf(a.actor_id))}</b> ${esc(a.type)} ${a.detail ? '· ' + esc(a.detail) : ''}</div>`).join('') || t().nothingHere}</div>
+      <div class="log">${(acts||[]).map(a => `<div>${new Date(a.created_at).toLocaleString()} — <b>${esc((isSS() && a.actor_id !== me.id && ['claim','bought','release','pledge','withdraw','line'].includes(a.type)) ? t().someoneAnon : nameOf(a.actor_id))}</b> ${esc(a.type)} ${a.detail ? '· ' + esc(a.detail) : ''}</div>`).join('') || t().nothingHere}</div>
     </div>
     <div class="card">
       <button class="btn ghost" id="season">${t().newSeason}</button>
