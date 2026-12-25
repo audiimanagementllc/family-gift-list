@@ -184,15 +184,30 @@ class QB {
   limit(n){ this.limitN = n; return this; }
   single(){ this._single = true; return this._exec(); }
   then(res, rej){ return this._exec().then(res, rej); }
-  _query(){
-    let q = fdb.collection(this.coll);
+  _queries(){
+    // Firestore caps 'in' filters at 30 values. A bigger list must be split
+    // into parallel chunk queries and merged, or the query errors out and the
+    // caller silently gets nothing. (This bit the home screen's coverage
+    // check: it passes every item id in the family at once — 60+ values — so
+    // the claims query failed and every person's chip read "0 covered" while
+    // their list itself showed the items claimed.)
+    let queries = [fdb.collection(this.coll)];
     for (const flt of this.filters) {
       // Firestore document ids are not stored as a field; an 'id' filter must
       // target the document path itself or it silently matches nothing.
       const field = flt.f === 'id' ? firebase.firestore.FieldPath.documentId() : flt.f;
-      q = q.where(field, flt.op, flt.v);
+      if (flt.op === 'in' && Array.isArray(flt.v) && flt.v.length > 30) {
+        const next = [];
+        for (let i = 0; i < flt.v.length; i += 30) {
+          const chunk = flt.v.slice(i, i + 30);
+          for (const q of queries) next.push(q.where(field, 'in', chunk));
+        }
+        queries = next;
+      } else {
+        queries = queries.map(q => q.where(field, flt.op, flt.v));
+      }
     }
-    return q;
+    return queries;
   }
   async _exec(){
     try {
@@ -210,8 +225,10 @@ class QB {
         const ref = await fdb.collection(this.coll).add(p);
         return { data: { id: ref.id }, error: null };
       }
-      const snap = await this._query().get();
-      const docs = snap.docs;
+      const snaps = await Promise.all(this._queries().map(q => q.get()));
+      const byId = new Map();
+      snaps.forEach(s => s.docs.forEach(d => byId.set(d.id, d)));
+      const docs = [...byId.values()];
       if (this.mode === 'update') {
         const batch = fdb.batch();
         docs.forEach(d => batch.update(d.ref, this.payload));
